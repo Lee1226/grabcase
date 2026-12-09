@@ -43,13 +43,13 @@ python app.py
 也可以使用：
 
 ```bash
-uvicorn app:app --host 0.0.0.0 --port 8000
+uvicorn app:app --host 0.0.0.0 --port 8001
 ```
 
 浏览器访问：
 
-- 管理页面： http://127.0.0.1:8000
-- API 文档： http://127.0.0.1:8000/docs
+- 管理页面： http://127.0.0.1:8001
+- API 文档： http://127.0.0.1:8001/docs
 
 ## 默认对象存储配置
 
