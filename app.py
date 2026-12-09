@@ -4,13 +4,15 @@ import json
 import os
 import re
 import threading
+import queue
+import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, parse_qs
 
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 
 BASE_URL = os.getenv("S3_BASE_URL", "http://192.168.0.138:9009/ai-test-result/").rstrip("/") + "/"
@@ -248,6 +250,147 @@ def get_videos(date: str = "", device_id: str = "", keyword: str = "", page: int
     offset = (page - 1) * page_size
     return {"total": total, "page": page, "page_size": page_size, "filtered_size_bytes": sum(x["size_bytes"] for x in items), "items": items[offset:offset + page_size]}
 
+@app.post("/api/download/batch")
+async def download_batch(request: Request):
+    """将选中视频或当前筛选结果打包为 ZIP，并以分块方式输出。"""
+    raw_body = (await request.body()).decode("utf-8", errors="replace")
+    form = parse_qs(raw_body, keep_blank_values=True)
+    keys = form.get("keys", [])
+    all_filtered = form.get("all_filtered", ["false"])[0].lower() == "true"
+    date = form.get("date", [""])[0].strip()
+    device_id = form.get("device_id", [""])[0].strip()
+    keyword = form.get("keyword", [""])[0].strip()
+
+    with records_lock:
+        inventory = list(video_records)
+
+    if all_filtered:
+        items = inventory
+        if date:
+            items = [x for x in items if x["date"] == date]
+        if device_id:
+            items = [x for x in items if x["device_id"] == device_id]
+        if keyword:
+            needle = keyword.casefold()
+            items = [x for x in items if needle in x["key"].casefold()]
+    else:
+        if not keys:
+            raise HTTPException(status_code=400, detail="请先勾选要下载的视频")
+        requested = set(keys)
+        available = {x["key"]: x for x in inventory}
+        missing = requested - available.keys()
+        if missing:
+            raise HTTPException(status_code=400, detail=f"有 {len(missing)} 个文件不在当前扫描清单中，请刷新列表后重试")
+        items = [available[key] for key in keys]
+
+    if not items:
+        raise HTTPException(status_code=400, detail="当前条件下没有可下载的视频")
+
+    # ZIP 文件使用原始对象 Key 作为归档路径，保留日期/设备/video 目录结构。
+    output_queue = queue.Queue(maxsize=4)
+    stop_event = threading.Event()
+    sentinel = object()
+    chunk_size = 256 * 1024
+
+    class QueueWriter:
+        def __init__(self):
+            self.buffer = bytearray()
+            self.position = 0
+
+        def writable(self):
+            return True
+
+        def seekable(self):
+            return False
+
+        def tell(self):
+            return self.position
+
+        def write(self, data):
+            if stop_event.is_set():
+                return len(data)
+            self.position += len(data)
+            self.buffer.extend(data)
+            while len(self.buffer) >= chunk_size and not stop_event.is_set():
+                chunk = bytes(self.buffer[:chunk_size])
+                del self.buffer[:chunk_size]
+                while not stop_event.is_set():
+                    try:
+                        output_queue.put(chunk, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+            return len(data)
+
+        def flush(self):
+            if self.buffer and not stop_event.is_set():
+                chunk = bytes(self.buffer)
+                self.buffer.clear()
+                while not stop_event.is_set():
+                    try:
+                        output_queue.put(chunk, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+
+    def create_archive():
+        writer = QueueWriter()
+        failures = []
+        try:
+            with zipfile.ZipFile(writer, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+                for index, item in enumerate(items, start=1):
+                    if stop_event.is_set():
+                        break
+                    key = item["key"]
+                    upstream = None
+                    try:
+                        url = BASE_URL + quote(key, safe="/")
+                        with make_session() as session:
+                            upstream = session.get(url, stream=True, timeout=(10, 120))
+                            upstream.raise_for_status()
+                            with archive.open(key, mode="w") as target:
+                                for chunk in upstream.iter_content(chunk_size=1024 * 1024):
+                                    if stop_event.is_set():
+                                        break
+                                    if chunk:
+                                        target.write(chunk)
+                    except Exception as exc:
+                        failures.append(f"{key}\t{exc}")
+                    finally:
+                        if upstream is not None:
+                            upstream.close()
+                if failures and not stop_event.is_set():
+                    archive.writestr("_下载失败清单.txt", "\n".join(failures))
+            writer.flush()
+        except Exception:
+            # 客户端中断时停止生产；其他归档异常会结束流。
+            pass
+        finally:
+            while not stop_event.is_set():
+                try:
+                    output_queue.put(sentinel, timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+
+    def stream_archive():
+        producer = threading.Thread(target=create_archive, daemon=True)
+        producer.start()
+        try:
+            while True:
+                chunk = output_queue.get()
+                if chunk is sentinel:
+                    break
+                yield chunk
+        finally:
+            stop_event.set()
+            producer.join(timeout=5)
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    headers = {"Content-Disposition": f"attachment; filename=grabcase_videos_{stamp}.zip"}
+    return StreamingResponse(stream_archive(), media_type="application/zip", headers=headers)
+
+
 @app.get("/api/download")
 def download_video(key: str):
     if not key or key.startswith("/") or "\\" in key or any(part in {".", ".."} for part in key.split("/")):
@@ -295,10 +438,10 @@ HTML = r"""<!doctype html>
 </style></head><body><header class="top">AI 测试视频存储管理</header><main>
 <section class="stats"><div class="card"><div class="muted">视频文件总数</div><div class="num" id="totalVideos">0</div></div><div class="card"><div class="muted">视频总容量</div><div class="num" id="totalSize">0 GB</div></div><div class="card"><div class="muted">涉及日期</div><div class="num" id="totalDates">0</div></div><div class="card"><div class="muted">涉及设备</div><div class="num" id="totalDevices">0</div></div></section>
 <section class="panel"><div class="heading">扫描条件</div><div class="filters"><div class="field"><label>开始日期</label><input type="date" id="startDate" value="2026-01-01"></div><div class="field"><label>结束日期</label><input type="date" id="endDate" value="2026-12-31"></div><button id="scanBtn" onclick="startScan()">开始扫描</button><button class="gray" onclick="refreshAll()">刷新统计</button><button class="green" onclick="location.href='/api/export'">导出 CSV</button></div><div class="status" id="status">尚未扫描</div><div class="track"><div class="bar" id="bar"></div></div></section>
-<section class="panel"><div class="heading">视频文件列表</div><div class="filters"><div class="field"><label>日期</label><select id="dateFilter" onchange="loadVideos()"><option value="">全部日期</option></select></div><div class="field"><label>设备编号</label><select id="deviceFilter" onchange="loadVideos()"><option value="">全部设备</option></select></div><div class="field"><label>文件名或路径</label><input id="keyword" placeholder="输入关键字" onkeydown="if(event.key==='Enter')loadVideos()"></div><button onclick="loadVideos()">查询</button></div><div class="summary"><span id="count">共 0 个视频</span><span id="pageSizeTotal">筛选总容量：0 MB</span></div><div class="tablewrap"><table><thead><tr><th>日期</th><th>设备编号</th><th>视频文件名</th><th>文件大小</th><th>最后修改时间</th><th>操作</th></tr></thead><tbody id="videoRows"><tr><td colspan="6" style="text-align:center">暂无数据，请先扫描</td></tr></tbody></table></div><div class="pages"><span id="pageInfo">第 1 页</span><button class="gray" onclick="changePage(-1)">上一页</button><button class="gray" onclick="changePage(1)">下一页</button></div></section>
+<section class="panel"><div class="heading">视频文件列表</div><div class="filters"><div class="field"><label>日期</label><select id="dateFilter" onchange="loadVideos()"><option value="">全部日期</option></select></div><div class="field"><label>设备编号</label><select id="deviceFilter" onchange="loadVideos()"><option value="">全部设备</option></select></div><div class="field"><label>文件名或路径</label><input id="keyword" placeholder="输入关键字" onkeydown="if(event.key==='Enter')loadVideos()"></div><button onclick="loadVideos()">查询</button></div><div class="filters" style="margin-top:14px"><button class="gray" onclick="selectCurrentPage()">全选本页</button><button class="gray" onclick="clearSelection()">取消选择</button><button class="green" id="downloadSelectedBtn" onclick="downloadSelected()">下载已选（0）</button><button class="green" onclick="downloadFiltered()">下载当前筛选全部</button><span class="muted" id="selectionInfo">已选择 0 个视频</span></div><div class="summary"><span id="count">共 0 个视频</span><span id="pageSizeTotal">筛选总容量：0 MB</span></div><div class="tablewrap"><table><thead><tr><th><input type="checkbox" id="pageSelectAll" aria-label="全选本页" onchange="toggleCurrentPage(this.checked)" style="min-width:auto;height:auto"></th><th>日期</th><th>设备编号</th><th>视频文件名</th><th>文件大小</th><th>最后修改时间</th><th>操作</th></tr></thead><tbody id="videoRows"><tr><td colspan="7" style="text-align:center">暂无数据，请先扫描</td></tr></tbody></table></div><div class="pages"><span id="pageInfo">第 1 页</span><button class="gray" onclick="changePage(-1)">上一页</button><button class="gray" onclick="changePage(1)">下一页</button></div></section>
 <section class="panel"><div class="heading">按日期统计视频容量</div><div id="dateChart" class="muted">暂无数据</div></section><section class="panel"><div class="heading">按设备统计视频容量（前 20 名）</div><div id="deviceChart" class="muted">暂无数据</div></section>
 </main><script>
-let page=1,total=0;const pageSize=50;const $=id=>document.getElementById(id);
+let page=1,total=0;const pageSize=50;const selectedKeys=new Set();const $=id=>document.getElementById(id);
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function size(n){if(n>=1073741824)return(n/1073741824).toFixed(3)+" GB";if(n>=1048576)return(n/1048576).toFixed(2)+" MB";if(n>=1024)return(n/1024).toFixed(2)+" KB";return n+" B";}
 function dateFmt(v){return v.replace(/^(\d{4})(\d{2})(\d{2})$/,"$1-$2-$3");}
@@ -308,8 +451,16 @@ async function refreshAll(){await loadStats();await loadOptions();page=1;await f
 async function loadStats(){const r=await fetch("/api/statistics"),d=await r.json();$("totalVideos").textContent=d.total_videos.toLocaleString();$("totalSize").textContent=d.total_size_gb.toFixed(3)+" GB";$("totalDates").textContent=d.total_dates;$("totalDevices").textContent=d.total_devices;chart("dateChart",d.date_statistics,"date");chart("deviceChart",d.device_statistics,"device_id");}
 function chart(id,items,kind){const root=$(id);if(!items.length){root.textContent="暂无数据";return;}const list=kind==="device_id"?items.slice(0,20):items,max=Math.max(...list.map(x=>x.size_bytes),1);root.innerHTML=list.map(x=>'<div class="chartrow"><div class="chartlabel" title="'+esc(x.name)+'">'+esc(kind==="date"?dateFmt(x.name):x.name)+'</div><div class="charttrack"><div class="chartfill" style="width:'+(x.size_bytes/max*100)+'%"></div></div><div class="chartvalue">'+size(x.size_bytes)+'（'+x.video_count+' 个）</div></div>').join("");}
 async function loadOptions(){const r=await fetch("/api/options"),d=await r.json();$("dateFilter").innerHTML='<option value="">全部日期</option>'+d.dates.map(x=>'<option value="'+esc(x)+'">'+esc(dateFmt(x))+'</option>').join("");$("deviceFilter").innerHTML='<option value="">全部设备</option>'+d.devices.map(x=>'<option value="'+esc(x)+'">'+esc(x)+'</option>').join("");}
-async function loadVideos(){page=1;await fetchVideos();}
-async function fetchVideos(){const p=new URLSearchParams({date:$("dateFilter").value,device_id:$("deviceFilter").value,keyword:$("keyword").value,page:String(page),page_size:String(pageSize)}),r=await fetch("/api/videos?"+p),d=await r.json();total=d.total;$("count").textContent="共 "+d.total+" 个视频";$("pageSizeTotal").textContent="筛选总容量："+size(d.filtered_size_bytes);if(!d.items.length){$("videoRows").innerHTML='<tr><td colspan="6" style="text-align:center">暂无视频数据</td></tr>';}else{$("videoRows").innerHTML=d.items.map(x=>{const filename=x.key.split("/").pop();return '<tr><td>'+esc(dateFmt(x.date))+'</td><td>'+esc(x.device_id)+'</td><td class="filename" title="'+esc(x.key)+'">'+esc(filename)+'</td><td>'+size(x.size_bytes)+'</td><td>'+esc(x.last_modified)+'</td><td><a href="/api/download?key='+encodeURIComponent(x.key)+'">下载</a></td></tr>';}).join("");}$("pageInfo").textContent="第 "+page+" 页 / 共 "+Math.max(1,Math.ceil(total/pageSize))+" 页";}
+async function loadVideos(){page=1;clearSelection();await fetchVideos();}
+async function fetchVideos(){const p=new URLSearchParams({date:$("dateFilter").value,device_id:$("deviceFilter").value,keyword:$("keyword").value,page:String(page),page_size:String(pageSize)}),r=await fetch("/api/videos?"+p),d=await r.json();total=d.total;$("count").textContent="共 "+d.total+" 个视频";$("pageSizeTotal").textContent="筛选总容量："+size(d.filtered_size_bytes);if(!d.items.length){$("videoRows").innerHTML='<tr><td colspan="7" style="text-align:center">暂无视频数据</td></tr>';}else{$("videoRows").innerHTML=d.items.map(x=>{const filename=x.key.split("/").pop();return '<tr><td><input type="checkbox" class="video-check" data-key="'+esc(x.key)+'" '+(selectedKeys.has(x.key)?'checked':'')+' onchange="toggleVideo(this)" style="min-width:auto;height:auto"></td><td>'+esc(dateFmt(x.date))+'</td><td>'+esc(x.device_id)+'</td><td class="filename" title="'+esc(x.key)+'">'+esc(filename)+'</td><td>'+size(x.size_bytes)+'</td><td>'+esc(x.last_modified)+'</td><td><a href="/api/download?key='+encodeURIComponent(x.key)+'">下载</a></td></tr>';}).join("");}$("pageInfo").textContent="第 "+page+" 页 / 共 "+Math.max(1,Math.ceil(total/pageSize))+" 页";updateSelectionUI();}
+function toggleVideo(input){if(input.checked)selectedKeys.add(input.dataset.key);else selectedKeys.delete(input.dataset.key);updateSelectionUI();}
+function toggleCurrentPage(checked){document.querySelectorAll(".video-check").forEach(input=>{input.checked=checked;if(checked)selectedKeys.add(input.dataset.key);else selectedKeys.delete(input.dataset.key);});updateSelectionUI();}
+function selectCurrentPage(){toggleCurrentPage(true);}
+function clearSelection(){selectedKeys.clear();const header=$("pageSelectAll");if(header)header.checked=false;updateSelectionUI();}
+function updateSelectionUI(){const count=selectedKeys.size;$("selectionInfo").textContent="已选择 "+count+" 个视频";$("downloadSelectedBtn").textContent="下载已选（"+count+"）";$("downloadSelectedBtn").disabled=count===0;const checks=[...document.querySelectorAll(".video-check")];const header=$("pageSelectAll");if(header)header.checked=checks.length>0&&checks.every(x=>x.checked);}
+function submitBatchDownload(fields){const form=document.createElement("form");form.method="POST";form.action="/api/download/batch";form.style.display="none";for(const [name,value] of Object.entries(fields)){if(Array.isArray(value)){for(const item of value){const input=document.createElement("input");input.type="hidden";input.name=name;input.value=item;form.appendChild(input);}}else{const input=document.createElement("input");input.type="hidden";input.name=name;input.value=value;form.appendChild(input);}}document.body.appendChild(form);form.submit();form.remove();}
+function downloadSelected(){if(!selectedKeys.size){alert("请先勾选视频");return;}submitBatchDownload({keys:[...selectedKeys]});}
+function downloadFiltered(){if(!total){alert("当前筛选条件下没有视频");return;}if(!confirm("将下载当前筛选条件下的全部 "+total+" 个视频，可能需要较长时间，是否继续？"))return;submitBatchDownload({all_filtered:"true",date:$("dateFilter").value,device_id:$("deviceFilter").value,keyword:$("keyword").value});}
 async function changePage(delta){const max=Math.max(1,Math.ceil(total/pageSize));if(page+delta<1||page+delta>max)return;page+=delta;await fetchVideos();}
 async function init(){try{await refreshAll();const r=await fetch("/api/status"),s=await r.json();if(s.running){$("scanBtn").disabled=true;poll();}else if(s.completed){$("status").textContent=s.message;$("bar").style.width="100%";}}catch(e){console.error("初始化失败",e);}}
 init();
